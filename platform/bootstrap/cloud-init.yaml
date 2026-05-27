@@ -1,0 +1,389 @@
+#cloud-config
+package_update: true
+package_upgrade: true
+packages:
+  - curl
+  - git
+  - openssl
+write_files:
+  - path: /opt/bootstrap/forgejo-bootstrap.yaml
+    permissions: '0644'
+    content: |
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: forgejo
+      ---
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: forgejo-pvc
+        namespace: forgejo
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 10Gi
+      ---
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: forgejo
+        namespace: forgejo
+      spec:
+        replicas: 1
+        selector:
+          matchLabels:
+            app: forgejo
+        template:
+          metadata:
+            labels:
+              app: forgejo
+          spec:
+            containers:
+              - name: forgejo
+                image: codeberg.org/forgejo/forgejo:latest
+                ports:
+                  - containerPort: 3000
+                volumeMounts:
+                  - name: data
+                    mountPath: /data
+            volumes:
+              - name: data
+                persistentVolumeClaim:
+                  claimName: forgejo-pvc
+      ---
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: forgejo
+        namespace: forgejo
+      spec:
+        type: ClusterIP
+        selector:
+          app: forgejo
+        ports:
+          - port: 3000
+            targetPort: 3000
+            protocol: TCP
+            name: http
+  - path: /opt/bootstrap/argocd-root.yaml
+    permissions: '0644'
+    content: |
+      apiVersion: argoproj.io/v1alpha1
+      kind: Application
+      metadata:
+        name: platform-root
+        namespace: argocd
+      spec:
+        project: default
+        source:
+          repoURL: http://forgejo.forgejo.svc.cluster.local:3000/your-repo.git
+          targetRevision: HEAD
+          path: apps
+        destination:
+          server: https://kubernetes.default.svc
+          namespace: default
+        syncPolicy:
+          automated:
+            prune: true
+            selfHeal: true
+  - path: /opt/bootstrap/repo/apps/root/kustomization.yaml
+    permissions: '0644'
+    content: |
+      apiVersion: kustomize.config.k8s.io/v1beta1
+      kind: Kustomization
+      resources:
+        - ../apps/core/headscale
+        - ../apps/core/networking
+        - ../apps/ingress/cloudflared
+  - path: /opt/bootstrap/repo/apps/core/headscale/kustomization.yaml
+    permissions: '0644'
+    content: |
+      apiVersion: kustomize.config.k8s.io/v1beta1
+      kind: Kustomization
+      resources:
+        - namespace.yaml
+        - deployment.yaml
+        - service.yaml
+  - path: /opt/bootstrap/repo/apps/core/headscale/namespace.yaml
+    permissions: '0644'
+    content: |
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: default
+  - path: /opt/bootstrap/repo/apps/core/headscale/deployment.yaml
+    permissions: '0644'
+    content: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: headscale
+        namespace: default
+      spec:
+        replicas: 1
+        selector:
+          matchLabels:
+            app: headscale
+        template:
+          metadata:
+            labels:
+              app: headscale
+          spec:
+            containers:
+              - name: headscale
+                image: headscale/headscale:latest
+                ports:
+                  - containerPort: 8080
+                resources:
+                  requests:
+                    cpu: 100m
+                    memory: 128Mi
+                  limits:
+                    cpu: 500m
+                    memory: 512Mi
+                command:
+                  - /bin/sh
+                  - -c
+                args:
+                  - |
+                    mkdir -p /etc/headscale /data
+                    cat > /etc/headscale/config.yaml <<'EOF'
+                    server_url: http://0.0.0.0:8080
+                    listen_addr: 0.0.0.0:8080
+                    db_type: sqlite3
+                    db_path: /data/headscale.db
+                    log_level: info
+                    EOF
+                    exec headscale serve --config /etc/headscale/config.yaml
+                volumeMounts:
+                  - name: data
+                    mountPath: /data
+            volumes:
+              - name: data
+                emptyDir: {}
+  - path: /opt/bootstrap/repo/apps/core/headscale/service.yaml
+    permissions: '0644'
+    content: |
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: headscale
+        namespace: default
+      spec:
+        type: ClusterIP
+        selector:
+          app: headscale
+        ports:
+          - port: 8080
+            targetPort: 8080
+            protocol: TCP
+            name: http
+  - path: /opt/bootstrap/repo/apps/core/networking/kustomization.yaml
+    permissions: '0644'
+    content: |
+      apiVersion: kustomize.config.k8s.io/v1beta1
+      kind: Kustomization
+      resources:
+        - headscale-auth-secret.yaml
+        - tailscale-daemonset.yaml
+  - path: /opt/bootstrap/repo/apps/core/networking/tailscale-daemonset.yaml
+    permissions: '0644'
+    content: |
+      apiVersion: apps/v1
+      kind: DaemonSet
+      metadata:
+        name: tailscale-daemonset
+        namespace: default
+      spec:
+        selector:
+          matchLabels:
+            app: tailscale
+        template:
+          metadata:
+            labels:
+              app: tailscale
+          spec:
+            hostNetwork: true
+            dnsPolicy: ClusterFirstWithHostNet
+            containers:
+              - name: tailscale
+                image: tailscale/tailscale:latest
+                securityContext:
+                  privileged: true
+                command:
+                  - /bin/sh
+                  - -c
+                args:
+                  - |
+                    tailscaled --state=/var/lib/tailscale/tailscaled.state &
+                    sleep 5
+                    tailscale up --login-server=http://headscale.default.svc.cluster.local:8080 --authkey=$(AUTH_KEY)
+                    wait
+                env:
+                  - name: AUTH_KEY
+                    valueFrom:
+                      secretKeyRef:
+                        name: headscale-auth
+                        key: AUTH_KEY
+                volumeMounts:
+                  - name: tailscale-state
+                    mountPath: /var/lib/tailscale
+            volumes:
+              - name: tailscale-state
+                emptyDir: {}
+  - path: /opt/bootstrap/repo/apps/core/networking/headscale-auth-secret.yaml
+    permissions: '0644'
+    content: |
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: headscale-auth
+        namespace: default
+      stringData:
+        AUTH_KEY: REPLACE_WITH_HEADSCALE_AUTH_KEY
+  - path: /opt/bootstrap/repo/apps/ingress/cloudflared/kustomization.yaml
+    permissions: '0644'
+    content: |
+      apiVersion: kustomize.config.k8s.io/v1beta1
+      kind: Kustomization
+      resources:
+        - secret.yaml
+        - deployment.yaml
+  - path: /opt/bootstrap/repo/apps/ingress/cloudflared/secret.yaml
+    permissions: '0644'
+    content: |
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: cloudflared-secret
+        namespace: default
+      stringData:
+        TUNNEL_TOKEN: REPLACE_ME
+  - path: /opt/bootstrap/repo/apps/ingress/cloudflared/deployment.yaml
+    permissions: '0644'
+    content: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: cloudflared
+        namespace: default
+      spec:
+        replicas: 1
+        selector:
+          matchLabels:
+            app: cloudflared
+        template:
+          metadata:
+            labels:
+              app: cloudflared
+          spec:
+            containers:
+              - name: cloudflared
+                image: cloudflare/cloudflared:latest
+                args:
+                  - tunnel
+                  - run
+                env:
+                  - name: TUNNEL_TOKEN
+                    valueFrom:
+                      secretKeyRef:
+                        name: cloudflared-secret
+                        key: TUNNEL_TOKEN
+                resources:
+                  requests:
+                    cpu: 50m
+                    memory: 64Mi
+                  limits:
+                    cpu: 200m
+                    memory: 256Mi
+  - path: /opt/bootstrap/repo/apps/core/forgejo/kustomization.yaml
+    permissions: '0644'
+    content: |
+      apiVersion: kustomize.config.k8s.io/v1beta1
+      kind: Kustomization
+      resources:
+        - namespace.yaml
+        - pvc.yaml
+        - deployment.yaml
+        - service.yaml
+  - path: /opt/bootstrap/repo/apps/core/forgejo/namespace.yaml
+    permissions: '0644'
+    content: |
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: forgejo
+  - path: /opt/bootstrap/repo/apps/core/forgejo/pvc.yaml
+    permissions: '0644'
+    content: |
+      apiVersion: v1
+      kind: PersistentVolumeClaim
+      metadata:
+        name: forgejo-pvc
+        namespace: forgejo
+      spec:
+        accessModes:
+          - ReadWriteOnce
+        resources:
+          requests:
+            storage: 10Gi
+  - path: /opt/bootstrap/repo/apps/core/forgejo/deployment.yaml
+    permissions: '0644'
+    content: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: forgejo
+        namespace: forgejo
+      spec:
+        replicas: 1
+        selector:
+          matchLabels:
+            app: forgejo
+        template:
+          metadata:
+            labels:
+              app: forgejo
+          spec:
+            containers:
+              - name: forgejo
+                image: codeberg.org/forgejo/forgejo:latest
+                ports:
+                  - containerPort: 3000
+                volumeMounts:
+                  - name: data
+                    mountPath: /data
+            volumes:
+              - name: data
+                persistentVolumeClaim:
+                  claimName: forgejo-pvc
+  - path: /opt/bootstrap/repo/apps/core/forgejo/service.yaml
+    permissions: '0644'
+    content: |
+      apiVersion: v1
+      kind: Service
+      metadata:
+        name: forgejo
+        namespace: forgejo
+      spec:
+        type: ClusterIP
+        selector:
+          app: forgejo
+        ports:
+          - port: 3000
+            targetPort: 3000
+            protocol: TCP
+            name: http
+runcmd:
+  - [ sh, -c, "curl -sfL https://get.k3s.io | sh -" ]
+  - [ sh, -c, "sleep 15" ]
+  - [ sh, -c, "export KUBECONFIG=/etc/rancher/k3s/k3s.yaml && until kubectl get nodes >/dev/null 2>&1; do sleep 5; done" ]
+  - [ sh, -c, "export KUBECONFIG=/etc/rancher/k3s/k3s.yaml && kubectl apply -f /opt/bootstrap/forgejo-bootstrap.yaml" ]
+  - [ sh, -c, "export KUBECONFIG=/etc/rancher/k3s/k3s.yaml && kubectl rollout status deployment/forgejo -n forgejo --timeout=300s" ]
+  - [ sh, -c, "ADMIN_PASS=$(openssl rand -base64 16 | tr -dc 'A-Za-z0-9' | head -c 16) && echo \"$ADMIN_PASS\" > /opt/bootstrap/forgejo-admin-pass && export KUBECONFIG=/etc/rancher/k3s/k3s.yaml && until kubectl exec -n forgejo deploy/forgejo -- sh -c 'command -v forgejo >/dev/null 2>&1'; do sleep 5; done && kubectl exec -n forgejo deploy/forgejo -- sh -c \"forgejo admin user create --username admin --password $ADMIN_PASS --email admin@example.com --admin --must-change-password=false || true\" && kubectl exec -n forgejo deploy/forgejo -- sh -c \"forgejo admin repo create --owner admin --name your-repo --private false || true\"" ]
+  - [ sh, -c, "mkdir -p /opt/bootstrap/repo && cd /opt/bootstrap/repo && git init . && git branch -M main && git config user.email 'bootstrap@localhost' && git config user.name 'bootstrap' && git add . && git commit -m 'Initial platform repo' || true && git remote add origin http://admin:$(cat /opt/bootstrap/forgejo-admin-pass)@forgejo.forgejo.svc.cluster.local:3000/admin/your-repo.git || true && git push -u origin main || true" ]
+  - [ sh, -c, "export KUBECONFIG=/etc/rancher/k3s/k3s.yaml && kubectl create namespace argocd || true && kubectl apply -n argocd -f https://raw.githubusercontent.com/argoproj/argo-cd/stable/manifests/install.yaml && kubectl rollout status deployment/argocd-server -n argocd --timeout=300s && kubectl apply -n argocd -f /opt/bootstrap/argocd-root.yaml" ]
+  - [ sh, -c, "export KUBECONFIG=/etc/rancher/k3s/k3s.yaml && kubectl rollout status deployment/argocd-server -n argocd --timeout=300s" ]

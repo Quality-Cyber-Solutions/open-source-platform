@@ -1,0 +1,12 @@
+# Terraform state and caches
+.terraform/
+*.tfstate
+*.tfstate.backup
+crash.log
+
+# .env files
+.env
+
+# Local OS and editor files
+.DS_Store
+.vscode/
